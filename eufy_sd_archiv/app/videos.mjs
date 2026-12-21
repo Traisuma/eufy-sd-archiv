@@ -146,10 +146,11 @@ const NAL_START = Buffer.from([0, 0, 1]);
 // Start-Code mit 3 oder 4 Byte, davor darf ein AUD/SEI stehen. Sonst null.
 function parametersatzCodec(body) {
   const kopf = body.subarray(0, 128);
-  for (let i = kopf.indexOf(NAL_START); i >= 0 && i + 3 < kopf.length; i = kopf.indexOf(NAL_START, i + 1)) {
+  for (let i = kopf.indexOf(NAL_START); i >= 0 && i + 4 < kopf.length; i = kopf.indexOf(NAL_START, i + 1)) {
     const nal = kopf[i + 3];
-    if (((nal >> 1) & 0x3f) === 32) return "hevc";
-    if ((nal & 0x1f) === 7) return "h264";
+    // HEVC-VPS ist genau 40 01; nur die Typ-Bits zu prüfen würde den H.264-P-Slice 0x41 als VPS werten
+    if (nal === 0x40 && kopf[i + 4] === 0x01) return "hevc";
+    if ((nal & 0x80) === 0 && (nal & 0x1f) === 7) return "h264";
   }
   return null;
 }
