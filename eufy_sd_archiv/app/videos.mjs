@@ -121,6 +121,11 @@ function zerlege(buf) {
   return pakete;
 }
 
+// encrypt_mode 3 = „Local Advanced Encryption“ der Eufy-App: Keyframes und Ton sind mit einem Schlüssel des Besitzers geschützt
+// (ECIES), der sich weder aus dem Download-Code noch aus getImageKey ableiten lässt (siehe mega-yfue/eufy-sdk#385).
+// Ein Download wäre vergeblich und würde als Fehlerserie die Kamera neu starten.
+const LOCAL_ADVANCED_ENCRYPTION = 3;
+
 // Anteil der erwarteten Bilder, ab dem ein Clip als vollständig gilt (frame_num zählt teils ein paar Bilder mehr/weniger)
 const VOLL = 0.98;
 
@@ -180,6 +185,28 @@ function dekodiere(roh, sn, did, code) {
     } else if (p.cmd === 1301 && p.data.length > 16) audio.push(p.data.subarray(16));
   }
   return { video, audio, ts, hevc: codec !== "h264" };
+}
+
+const beginntMitStartCode = (b) => b[0] === 0 && b[1] === 0 && (b[2] === 1 || (b[2] === 0 && b[3] === 1));
+
+// Verschlüsselte Keyframes (kein Start-Code) bei Klartext-P-Frames und ohne Download-Code: dasselbe Muster wie bei
+// „Local Advanced Encryption“, auch wenn der Datensatz encrypt_mode 0 meldet (beobachtet an der T8214). Nicht ladbar;
+// als Fehler gezählt würde es wiederholte Downloads und nach drei Clips einen Kamera-Neustart auslösen.
+function geschuetzteKeyframes(r) {
+  if (/[0-9]/.test(r.code)) return false;
+  let schluesselbilder = 0, ohneStartcode = 0, andere = 0, andereKlartext = 0;
+  for (const p of zerlege(r.roh)) {
+    if (p.cmd !== 1300 || p.data.length <= 22) continue;
+    const body = p.data.subarray(22);
+    if ((p.data.readUInt8(4) & 1) === 1) {
+      schluesselbilder++;
+      if (body.indexOf(NAL_START) < 0) ohneStartcode++;
+    } else {
+      andere++;
+      if (beginntMitStartCode(body)) andereKlartext++;
+    }
+  }
+  return schluesselbilder > 0 && ohneStartcode === schluesselbilder && andere > 0 && andereKlartext === andere;
 }
 
 async function baueMp4({ video, audio, ts, hevc }, sn, ziel) {
@@ -296,6 +323,11 @@ async function ladeStation(st) {
       const schluessel = `${st.getSerial()}:${c.record_id}`;
       const soll = sollBilder(c);
       const zeit = c.start_time.slice(11);
+      if (Number(c.encrypt_mode) === LOCAL_ADVANCED_ENCRYPTION) {
+        console.log(`    ${name} ${tag.slice(8)}.${tag.slice(5, 7)}. [${i + 1}/${clips.length}] ${zeit} übersprungen: mit „Local Advanced Encryption“ aufgenommen, nicht ladbar`);
+        status.aufgegeben.push(`${zeit} (Local Advanced Encryption)`);
+        return null;
+      }
       // vorhandene Datei mit weniger als VOLL der erwarteten Bilder wird neu geladen
       const alt = existsSync(ziel) && soll >= 45 ? await bilderInDatei(ziel) : 0;
       const rumpf = alt > 0 && alt < soll * VOLL;
@@ -304,16 +336,22 @@ async function ladeStation(st) {
       const kopf = `    ${name} ${tag.slice(8)}.${tag.slice(5, 7)}. [${i + 1}/${clips.length}] ${zeit}${rumpf ? " (neu, war unvollständig)" : ""} …`;
       try {
         // bis zu 3 Versuche; ein Versuch gilt als vollständig, wenn er mind. VOLL der erwarteten Bilder liefert
-        let best = null, letzterFehler = null;
+        let best = null, letzterFehler = null, geschuetzt = false;
         for (let v = 1; v <= 3; v++) {
           try {
             const r = await ladeClip(st, dev, c);
             const d = dekodiere(r.roh, st.getSerial(), st.rawStation.p2p_did, r.code);
             const n = d.video.length;
+            if (!n && geschuetzteKeyframes(r)) { geschuetzt = true; break; }
             if (!best || n > best.n) best = { d, n };
             if (n >= soll * VOLL) break;
           } catch (e) { letzterFehler = e; }
           await warte(3);
+        }
+        if (geschuetzt) {
+          console.log(`${kopf} übersprungen: Keyframes verschlüsselt (Video-Verschlüsselung in der Eufy-App aktiv?), nicht ladbar`);
+          status.aufgegeben.push(`${zeit} (Keyframes verschlüsselt)`);
+          return null;
         }
         if (!best) throw letzterFehler;
         fehlerserie = 0;
